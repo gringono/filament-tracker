@@ -31,7 +31,7 @@ function useViewport(){
   return {...vp,zoom,isMobile:vp.width<=600};
 }
 
-const VERSION="v7.22";
+const VERSION="v7.23";
 const STORAGE_KEY="filament_v3";
 const API_KEY_KEY="filament_apikey";
 const PRINTERS_KEY="filament_printers";
@@ -998,7 +998,7 @@ function SpulenDetail({fil,spoolId,ortVon,onSpool,onBack,onEdit,onDelete,onAddSp
       {akt?<>
         <button onClick={onWiegen} style={kachel}><Icon name="scale" size={22}/>Wiegen</button>
         <button onClick={()=>onRfid(akt.s.id)} style={kachel}><Icon name="nfc" size={22}/>Tag schreiben</button>
-        <button onClick={()=>onPlatz(akt.s)} style={kachel}><Icon name={akt.imDrucker?"box":"printer"} size={22}/>{akt.imDrucker?"Ins Lager":"In Drucker"}</button>
+        <button onClick={()=>onPlatz(akt.s)} style={kachel}><Icon name="printer" size={22}/>{akt.imDrucker?"Umlegen":"In Drucker"}</button>
       </>:<button onClick={onAddSpool} style={{...kachel,background:TEXT,color:BG,fontWeight:700,fontSize:14,flexDirection:"row",justifyContent:"center"}}><Icon name="plus" size={18}/>Spule hinzufügen</button>}
     </div>
 
@@ -1072,14 +1072,10 @@ function PlatzModal({fil,spool,imDrucker,drucker,fotos,belegt,startDrucker,onMov
     </Modal>;
   }
 
-  return <Modal title={imDrucker?"Ins Lager":"In Drucker einlegen"} onClose={onClose}>
+  // Spule im Drucker: oben Drucker/Slot wechseln (auch im selben AMS), darunter ins Lager
+  return <Modal title={imDrucker?"Spule umlegen":"In Drucker einlegen"} onClose={onClose}>
     {kopf}
-    {imDrucker&&<div style={{background:SURFACE2,borderRadius:14,padding:12,display:"flex",flexDirection:"column",gap:10}}>
-      <Field label="LAGERORT"><LocationCombo value={ort} onChange={setOrt}/></Field>
-      <Field label="RESTGEWICHT (g)"><input style={inputStyle} type="number" value={gewicht} onChange={e=>setGewicht(e.target.value)}/></Field>
-      <button onClick={()=>onMove({location:ort||"Lager",weight:parseInt(gewicht)||0})} style={{...bloss,background:TEXT,color:BG,borderRadius:12,padding:"12px 0",fontWeight:700,fontSize:14,textAlign:"center"}}>Ins Lager legen</button>
-    </div>}
-    <div style={{...etikett,marginTop:imDrucker?6:0}}>{imDrucker?"ODER IN ANDEREN DRUCKER":"DRUCKER WÄHLEN"}</div>
+    <div style={etikett}>{imDrucker?"ANDERER DRUCKER ODER SLOT":"DRUCKER WÄHLEN"}</div>
     <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
       {drucker.map(p=>{
         const plan=belegt[p], frei=plan.slots.filter(s=>!s.belegt).length;
@@ -1093,6 +1089,14 @@ function PlatzModal({fil,spool,imDrucker,drucker,fotos,belegt,startDrucker,onMov
       })}
     </div>
     {drucker.length===0&&<div style={{fontSize:12,color:TEXT_MUTED}}>Noch keine Drucker – in ⚙️ anlegen.</div>}
+    {imDrucker&&<>
+      <div style={{...etikett,marginTop:6}}>ODER INS LAGER</div>
+      <div style={{background:SURFACE2,borderRadius:14,padding:12,display:"flex",flexDirection:"column",gap:10}}>
+        <Field label="LAGERORT"><LocationCombo value={ort} onChange={setOrt}/></Field>
+        <Field label="RESTGEWICHT (g)"><input style={inputStyle} type="number" value={gewicht} onChange={e=>setGewicht(e.target.value)}/></Field>
+        <button onClick={()=>onMove({location:ort||"Lager",weight:parseInt(gewicht)||0})} style={{...bloss,background:TEXT,color:BG,borderRadius:12,padding:"12px 0",fontWeight:700,fontSize:14,textAlign:"center"}}>Ins Lager legen</button>
+      </div>
+    </>}
   </Modal>;
 }
 

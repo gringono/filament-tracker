@@ -1,4 +1,4 @@
-const CACHE = "filament-v7.22";
+const CACHE = "filament-v7.23";
 const ASSETS = ["./index.html", "./manifest.json"];
 
 self.addEventListener("install", e => {
