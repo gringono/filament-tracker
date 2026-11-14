@@ -31,7 +31,7 @@ function useViewport(){
   return {...vp,zoom,isMobile:vp.width<=600};
 }
 
-const VERSION="v7.23";
+const VERSION="v7.24";
 const STORAGE_KEY="filament_v3";
 const API_KEY_KEY="filament_apikey";
 const PRINTERS_KEY="filament_printers";
@@ -847,12 +847,17 @@ const bloss={background:"none",border:"none",padding:0,cursor:"pointer",color:"i
 const etikett={...mono,fontSize:11,color:TEXT_MUTED,letterSpacing:"0.08em",fontWeight:600};
 
 // ── Startseite: Drucker ──
-function SlotZelle({slot,size,zeigeName,kompakt,onClick}){
+function SlotZelle({slot,size,zeigeName,kompakt,onClick,ziehen,drucker,markiert,gezogen}){
   const b=slot.belegt;
   const pct=b?calcPct(b.spool.weight,startG(b.fil,b.spool)):0;
   const rot=b&&pct<KNAPP;
   return <button onClick={onClick} title={b?`${slot.name}: ${b.fil.brand} ${b.fil.colorName}`:`${slot.name}: leer`}
-    style={{...bloss,width:"100%",display:"flex",flexDirection:"column",alignItems:"center",gap:3,minWidth:0}}>
+    data-slot={ziehen?slot.name:undefined} data-drucker={ziehen?drucker:undefined}
+    onPointerDown={ziehen?e=>ziehen(e,slot):undefined} onContextMenu={ziehen?e=>e.preventDefault():undefined}
+    style={{...bloss,width:"100%",display:"flex",flexDirection:"column",alignItems:"center",gap:3,minWidth:0,
+      userSelect:"none",WebkitUserSelect:"none",WebkitTouchCallout:"none",borderRadius:12,
+      background:markiert?"rgba(134,239,172,0.14)":"transparent",boxShadow:markiert?`inset 0 0 0 1.5px ${MINT}`:"none",
+      opacity:gezogen?0.35:1,transition:"background .12s, opacity .12s"}}>
     <Ring hex={b?.fil.colorHex} pct={pct} size={size} dicke={kompakt?3:size>40?5:4} leer={!b}>
       {zeigeName&&!kompakt&&slot.name.length<=3&&<span style={{fontSize:10,color:TEXT_DIM,fontWeight:600}}>{slot.name}</span>}
     </Ring>
@@ -867,12 +872,76 @@ function DruckerFoto({src,size}){
   if(!src)return null;
   return <img src={src} alt="" style={{width:size,height:size,borderRadius:Math.round(size/4),objectFit:"cover",flexShrink:0,display:"block"}}/>;
 }
-function DruckerKarte({name,foto,plan,onSlot,onOhneSlot}){
+// Spule im Drucker verschieben: Slot gedrückt halten (0,35 s), dann auf einen anderen Slot ziehen.
+// Leerer Slot → verschieben, belegter Slot → tauschen. Kurzes Antippen öffnet weiter die Spule.
+function useSlotZiehen(drucker,onZiehen){
+  const [zug,setZug]=useState(null);          // {von, b, x, y, ueber}
+  const z=useRef(null), nachZug=useRef(false);
+  function ende(){
+    const st=z.current;
+    if(!st)return;
+    clearTimeout(st.timer);
+    window.removeEventListener("pointermove",st.move);
+    window.removeEventListener("pointerup",st.up);
+    window.removeEventListener("pointercancel",st.cancel);
+    window.removeEventListener("touchmove",st.touch);
+    z.current=null;
+    setZug(null);
+  }
+  function zielUnter(x,y){
+    const el=document.elementFromPoint(x,y);
+    const t=el&&el.closest("[data-slot]");
+    return t&&t.dataset.drucker===drucker?t.dataset.slot:null;
+  }
+  function start(e,slot){
+    if(!slot.belegt||(e.pointerType==="mouse"&&e.button!==0))return;
+    ende();
+    const st={x0:e.clientX,y0:e.clientY,aktiv:false};
+    st.move=ev=>{
+      if(!st.aktiv){if(Math.hypot(ev.clientX-st.x0,ev.clientY-st.y0)>8)ende();return;}
+      const ueber=zielUnter(ev.clientX,ev.clientY);
+      setZug(g=>g&&{...g,x:ev.clientX,y:ev.clientY,ueber:ueber!==g.von?ueber:null});
+    };
+    st.up=ev=>{
+      if(st.aktiv){
+        nachZug.current=true;setTimeout(()=>{nachZug.current=false;},400);
+        const nach=zielUnter(ev.clientX,ev.clientY);
+        if(nach&&nach!==slot.name){haptik();onZiehen(drucker,slot.name,nach);}
+      }
+      ende();
+    };
+    st.cancel=()=>ende();
+    // Während des Ziehens nicht scrollen (iPhone: touchmove muss abgebrochen werden)
+    st.touch=ev=>{if(st.aktiv)ev.preventDefault();};
+    st.timer=setTimeout(()=>{
+      st.aktiv=true;
+      if(navigator.vibrate)try{navigator.vibrate(8);}catch{}
+      setZug({von:slot.name,b:slot.belegt,x:st.x0,y:st.y0,ueber:null});
+    },350);
+    z.current=st;
+    window.addEventListener("pointermove",st.move);
+    window.addEventListener("pointerup",st.up);
+    window.addEventListener("pointercancel",st.cancel);
+    window.addEventListener("touchmove",st.touch,{passive:false});
+  }
+  useEffect(()=>ende,[]);
+  // Klick direkt nach dem Ziehen nicht als Antippen werten
+  const klick=f=>()=>{if(nachZug.current)return;f();};
+  const geist=zug&&ReactDOM.createPortal(
+    <div style={{position:"fixed",left:zug.x-30,top:zug.y-30,pointerEvents:"none",zIndex:200,
+      filter:"drop-shadow(0 10px 18px rgba(0,0,0,0.6))",transform:"scale(1.15)"}}>
+      <Ring hex={zug.b.fil.colorHex} pct={calcPct(zug.b.spool.weight,startG(zug.b.fil,zug.b.spool))} size={60} dicke={6}/>
+    </div>,document.body);
+  return {zug,start,klick,geist};
+}
+
+function DruckerKarte({name,foto,plan,onSlot,onOhneSlot,onZiehen}){
   // Eingeklappt: nur Farbpunkte. Zustand je Drucker merken (nur auf diesem Gerät).
   // Ohne gespeicherten Zustand: ab 13 Slots (3 AMS) eingeklappt, sonst offen.
   const merkKey="drucker_zu:"+name;
   const [zu,setZu]=useState(()=>{try{const v=localStorage.getItem(merkKey);return v===null?plan.anzahl>12:v==="1";}catch{return plan.anzahl>12;}});
   const umschalten=()=>setZu(z=>{const n=!z;try{localStorage.setItem(merkKey,n?"1":"0");}catch{}return n;});
+  const {zug,start,klick,geist}=useSlotZiehen(name,onZiehen);
   const belegtN=plan.slots.filter(s=>s.belegt).length;
   const mehrereGruppen=plan.gruppen.length>1;
   return <div style={{background:SURFACE,borderRadius:18,padding:zu?"12px":"12px 12px 8px",marginBottom:8}}>
@@ -902,7 +971,8 @@ function DruckerKarte({name,foto,plan,onSlot,onOhneSlot}){
             {mehrereGruppen&&<span style={{width:28,fontSize:11,color:TEXT_MUTED,flexShrink:0,overflow:"hidden",textOverflow:"ellipsis",paddingTop:16}}>{ri===0?g.name:""}</span>}
             <div style={{flex:1,display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:4,justifyItems:"center"}}>
               {reihe.map(sl=><SlotZelle key={sl.name} slot={sl} size={46}
-                zeigeName={g.slots.length>1||mehrereGruppen} onClick={()=>onSlot(name,sl)}/>)}
+                zeigeName={g.slots.length>1||mehrereGruppen} onClick={klick(()=>onSlot(name,sl))}
+                ziehen={onZiehen?start:null} drucker={name} markiert={zug&&zug.ueber===sl.name} gezogen={zug&&zug.von===sl.name}/>)}
             </div>
           </div>);
         })}
@@ -912,6 +982,7 @@ function DruckerKarte({name,foto,plan,onSlot,onOhneSlot}){
             {plan.extra.map(x=><SlotZelle key={x.spool.id} slot={{name:"?",belegt:x}} size={46} zeigeName onClick={()=>onOhneSlot(name,x)}/>)}
           </div>
         </div>}
+        {geist}
       </>}
   </div>;
 }
@@ -1031,11 +1102,17 @@ function PlatzModal({fil,spool,imDrucker,drucker,fotos,belegt,startDrucker,onMov
   function waehleSlot(p,slot){
     const b=slot.belegt;
     if(b&&b.spool.id===spool.id){onClose();return;}
+    // Liegt die Spule selbst in einem Slot, wird getauscht: die andere Spule kommt an ihren bisherigen Platz
+    const altPlan=imDrucker&&belegt[spool.printer];
+    const altSlot=altPlan&&altPlan.slots.find(s=>s.belegt&&s.belegt.spool.id===spool.id);
     if(b){
       const wo=belegt[p].anzahl>1?`Slot ${slot.name} von ${p}`:p;
-      if(!confirm(`In ${wo} liegt ${b.fil.brand} ${b.fil.colorName} (${b.spool.weight} g).\nErsetzen? Die alte Spule geht ins Lager.`))return;
+      const hin=altSlot?(altPlan.anzahl>1?`Slot ${altSlot.name}${spool.printer!==p?` von ${spool.printer}`:""}`:spool.printer):"";
+      if(!confirm(altSlot
+        ?`In ${wo} liegt ${b.fil.brand} ${b.fil.colorName} (${b.spool.weight} g).\nTauschen? Sie kommt dann in ${hin}.`
+        :`In ${wo} liegt ${b.fil.brand} ${b.fil.colorName} (${b.spool.weight} g).\nErsetzen? Die alte Spule geht ins Lager.`))return;
     }
-    onMove({printer:p,slot:slot.name});
+    onMove({printer:p,slot:slot.name,tauschen:!!altSlot});
   }
   function waehleDrucker(p){
     const plan=belegt[p];
@@ -1101,7 +1178,7 @@ function PlatzModal({fil,spool,imDrucker,drucker,fotos,belegt,startDrucker,onMov
 }
 
 // ── Leeren Slot füllen: Spule aus dem Lager wählen ──
-function SlotFuellenModal({drucker,slot,mehrereSlots,filaments,onPick,onClose}){
+function SlotFuellenModal({drucker,slot,mehrereSlots,filaments,onPick,onNeu,onClose}){
   const [q,setQ]=useState("");
   const such=q.trim().toLowerCase();
   const liste=[];
@@ -1111,7 +1188,12 @@ function SlotFuellenModal({drucker,slot,mehrereSlots,filaments,onPick,onClose}){
   }
   liste.sort((a,b)=>`${a.fil.material} ${a.fil.brand} ${a.fil.colorName}`.localeCompare(`${b.fil.material} ${b.fil.brand} ${b.fil.colorName}`));
   return <Modal title={mehrereSlots?`${drucker} · ${slot}`:drucker} onClose={onClose}>
-    <div style={{fontSize:13,color:TEXT_DIM}}>Welche Spule aus dem Lager einlegen?</div>
+    <button onClick={onNeu} style={{...bloss,display:"flex",alignItems:"center",gap:14,background:TEXT,color:BG,borderRadius:16,padding:"14px 16px",textAlign:"left",width:"100%"}}>
+      <Icon name="plus" size={26}/>
+      <div><div style={{fontSize:15,fontWeight:700}}>Neue Spule anlegen</div>
+        <div style={{fontSize:12,opacity:0.7,marginTop:2}}>Etikett scannen – kommt direkt {mehrereSlots?`in Slot ${slot}`:`in den ${drucker}`}</div></div>
+    </button>
+    <div style={{...etikett,marginTop:4}}>ODER AUS DEM LAGER</div>
     <input style={inputStyle} value={q} onChange={e=>setQ(e.target.value)} placeholder="Suchen: Farbe, Marke, Material…"/>
     {liste.length===0&&<div style={{fontSize:13,color:TEXT_MUTED,textAlign:"center",padding:"16px 0"}}>Keine passende Spule im Lager.</div>}
     {liste.map(({fil,s})=><button key={s.id} onClick={()=>onPick(fil.id,s.id)} style={{...bloss,display:"flex",alignItems:"center",gap:12,background:SURFACE2,borderRadius:14,padding:"8px 12px",textAlign:"left"}}>
@@ -1606,7 +1688,9 @@ function FilamentModal({initial,onSave,onClose,onDelete,printers,onAddPrinter}){
     // collect new printers
     const allPrinters=[...new Set([...printers,...form.inUse.map(u=>u.printer).filter(Boolean)])];
     onAddPrinter(allPrinters);
-    onSave(form);
+    // neue Spulen ohne eingetragenes Restgewicht sind voll
+    const voll=sp=>(sp.weight===""||sp.weight==null)?{...sp,weight:startG(form,sp)}:sp;
+    onSave(initial?.id?form:{...form,stock:form.stock.map(voll),inUse:form.inUse.map(voll)});
   }
 
   const karte={background:SURFACE2,borderRadius:18,padding:14,display:"flex",flexDirection:"column",gap:12};
@@ -1621,7 +1705,7 @@ function FilamentModal({initial,onSave,onClose,onDelete,printers,onAddPrinter}){
         <Ring hex={form.colorHex} pct={calcPct(sp.weight,st)} size={40} dicke={5} leer={!form.colorHex}/>
         <div style={{flex:1,minWidth:0}}>{ortFeld}</div>
         <label style={{width:84,display:"flex",flexDirection:"column",gap:4}}><span style={{...labelCss,marginBottom:0}}>REST (g)</span>
-          <input style={{...inputStyle,width:84}} type="number" value={sp.weight} onChange={e=>update(sp.id,"weight",parseInt(e.target.value)||0)} placeholder="Gramm"/></label>
+          <input style={{...inputStyle,width:84}} type="number" value={sp.weight} onChange={e=>update(sp.id,"weight",parseInt(e.target.value)||0)} placeholder={String(st)}/></label>
         <button onClick={()=>entfernen(sp.id)} aria-label="Spule entfernen" style={{...bloss,color:ROT,padding:"10px 2px"}}><Icon name="trash" size={18}/></button>
       </div>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
@@ -1706,7 +1790,8 @@ function FilamentModal({initial,onSave,onClose,onDelete,printers,onAddPrinter}){
     <div style={karte}>
       {kopfzeile("printer",`IM DRUCKER · ${form.inUse.length}`)}
       {form.inUse.map(u=>spulenZeile(u,
-        <Field label="DRUCKER"><PrinterSelect value={u.printer} onChange={v=>updateInUse(u.id,"printer",v)} printers={printers}/></Field>,
+        <Field label={u.slot?`DRUCKER · SLOT ${u.slot}`:"DRUCKER"}><PrinterSelect value={u.printer}
+          onChange={v=>setForm(f=>({...f,inUse:f.inUse.map(x=>x.id===u.id?{...x,printer:v,slot:v===x.printer?x.slot:undefined}:x)}))} printers={printers}/></Field>,
         updateInUse,removeInUse,
         <button onClick={()=>returnInUseToStock(u.id)} style={{...linkBtn,color:TEXT}}>↩ ins Lager</button>))}
 
@@ -2155,10 +2240,17 @@ function App(){
     setDupeCheck(null);
   }
   // Spule in einen Drucker-Slot legen oder ins Lager zurück.
-  // ziel: {printer,slot} oder {location,weight}. Liegt im Ziel-Slot schon eine Spule, geht sie ins Lager.
+  // ziel: {printer,slot,tauschen?} oder {location,weight}. Liegt im Ziel-Slot schon eine Spule, geht sie ins Lager –
+  // mit tauschen:true stattdessen an den bisherigen Platz der verschobenen Spule (wenn die in einem Slot lag).
   function verschieben(filId,spoolId,ziel){
     setFilaments(fs=>{
-      let spool=null;
+      let spool=null, tausch=null;
+      if(ziel.tauschen){
+        const alt=fs.flatMap(f=>f.inUse||[]).find(u=>u.id===spoolId);
+        const altPlan=alt&&belegung(fs,[alt.printer],einheiten)[alt.printer];
+        const altSlot=altPlan&&altPlan.slots.find(s=>s.belegt&&s.belegt.spool.id===spoolId);
+        if(altSlot)tausch={printer:alt.printer,slot:altSlot.name};
+      }
       let neu=fs.map(f=>{
         if(f.id!==filId)return f;
         const s=spulenVon(f).find(x=>x.id===spoolId);
@@ -2178,10 +2270,11 @@ function App(){
         }
         neu=neu.map(f=>{
           if(!(f.inUse||[]).some(u=>fest.has(u.id)||raus.has(u.id)))return f;
-          const zurueck=f.inUse.filter(u=>raus.has(u.id)).map(({printer,slot,...r})=>({...r,location:"Lager"}));
+          const weg=f.inUse.filter(u=>raus.has(u.id)).map(({printer,slot,...r})=>r);
           return {...f,
-            inUse:f.inUse.filter(u=>!raus.has(u.id)).map(u=>fest.has(u.id)?{...u,slot:fest.get(u.id)}:u),
-            stock:[...(f.stock||[]),...zurueck]};
+            inUse:[...f.inUse.filter(u=>!raus.has(u.id)).map(u=>fest.has(u.id)?{...u,slot:fest.get(u.id)}:u),
+              ...(tausch?weg.map(r=>({...r,...tausch})):[])],
+            stock:[...(f.stock||[]),...(tausch?[]:weg.map(r=>({...r,location:"Lager"})))]};
         });
         neu=neu.map(f=>f.id===filId?{...f,inUse:[...(f.inUse||[]),{...rest,printer:ziel.printer,slot:ziel.slot}]}:f);
       }else{
@@ -2360,8 +2453,13 @@ function App(){
         </button>}
 
         {suche===null&&filter==="Alle"&&alleDrucker.length>0&&<div style={{marginTop:18}}>
-          <div style={{...etikett,marginBottom:8}}>DRUCKER</div>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginBottom:8}}>
+            <div style={etikett}>DRUCKER</div>
+            {mehrfach.length>0&&<div style={{fontSize:10,color:TEXT_MUTED}}>Spule halten und ziehen zum Tauschen</div>}
+          </div>
           {mehrfach.map(p=><DruckerKarte key={p} name={p} foto={fotos[p]} plan={belegt[p]} onSlot={slotGeklickt}
+            onZiehen={(drucker,von,nach)=>{const b=belegt[drucker].slots.find(s=>s.name===von)?.belegt;
+              if(b)verschieben(b.fil.id,b.spool.id,{printer:drucker,slot:nach,tauschen:true});}}
             onOhneSlot={(drucker,x)=>setPlatz({filId:x.fil.id,spoolId:x.spool.id,drucker})}/>)}
           {einzel.length>0&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
             {einzel.map(p=><DruckerKachel key={p} name={p} foto={fotos[p]} plan={belegt[p]} onSlot={slotGeklickt}/>)}
@@ -2454,7 +2552,8 @@ function App(){
       onMove={ziel=>{verschieben(platzFil.id,platzSpule.id,ziel);setPlatz(null);}}/>}
     {slotFuellen&&<SlotFuellenModal drucker={slotFuellen.printer} slot={slotFuellen.slot} mehrereSlots={slotFuellen.mehrere} filaments={filaments}
       onClose={()=>setSlotFuellen(null)}
-      onPick={(filId,spoolId)=>{verschieben(filId,spoolId,{printer:slotFuellen.printer,slot:slotFuellen.slot});setSlotFuellen(null);}}/>}
+      onPick={(filId,spoolId)=>{verschieben(filId,spoolId,{printer:slotFuellen.printer,slot:slotFuellen.slot});setSlotFuellen(null);}}
+      onNeu={()=>{setModal({inUse:[{id:genId(),printer:slotFuellen.printer,slot:slotFuellen.slot,weight:""}]});setSlotFuellen(null);}}/>}
     {rfidFil&&<RfidWriteModal fil={rfidFil} startSpoolId={rfidFor.spoolId} onClose={()=>setRfidFor(null)}/>}
     {modal==="add"&&<FilamentModal onSave={handleSave} onClose={()=>setModal(null)} printers={printers} onAddPrinter={handleAddPrinter}/>}
     {modal==="settings"&&<SettingsModal onClose={()=>setModal(null)} printers={printers} einheiten={einheiten} fotos={fotos}
