@@ -31,12 +31,14 @@ function useViewport(){
   return {...vp,zoom,isMobile:vp.width<=600};
 }
 
-const VERSION="v7.24";
+const VERSION="v7.25";
 const STORAGE_KEY="filament_v3";
 const API_KEY_KEY="filament_apikey";
 const PRINTERS_KEY="filament_printers";
 const SCALE_HOST_KEY="filament_scale_host";
 const DEFAULT_SCALE_HOST="spulenwaage.local";
+const SCALE_HOST2_KEY="filament_scale_host2"; // Tischwaage, leer = nicht vorhanden
+const KERN_ARTEN=["Kunststoff","Pappe","Mehrweg"];
 const DEFAULT_PRINTERS=["Bambu H2C","VCore 4.1","HevOrt"];
 const MATERIALS=["PLA","PETG","ABS","ASA","ABS-GF","XPETG","TPU","PA","PC","PVA","HIPS","CF","Sonstiges"];
 const DIAMETERS=[1.75,2.85];
@@ -57,6 +59,13 @@ function loadPrinters(){try{return JSON.parse(localStorage.getItem(PRINTERS_KEY)
 function savePrinters(p){localStorage.setItem(PRINTERS_KEY,JSON.stringify(p));}
 function loadScaleHost(){return localStorage.getItem(SCALE_HOST_KEY)||DEFAULT_SCALE_HOST;}
 function saveScaleHost(h){localStorage.setItem(SCALE_HOST_KEY,h||DEFAULT_SCALE_HOST);}
+function loadScaleHost2(){return localStorage.getItem(SCALE_HOST2_KEY)||"";}
+function saveScaleHost2(h){localStorage.setItem(SCALE_HOST2_KEY,h||"");}
+// Alle eingetragenen Waagen: die erste gibt es immer, die Tischwaage nur mit Adresse
+function waagen(){
+  const zwei=loadScaleHost2();
+  return [{name:"Spulenwaage",host:loadScaleHost()},...(zwei?[{name:"Tischwaage",host:zwei}]:[])];
+}
 // Einheiten je Drucker (AMS, INDX, externe Spule …): {"Bambu H2C":[{name:"A",slots:4},…]}
 function loadEinheiten(){try{return JSON.parse(localStorage.getItem(EINHEITEN_KEY))||{};}catch{return{};}}
 function saveEinheiten(e){localStorage.setItem(EINHEITEN_KEY,JSON.stringify(e));}
@@ -120,6 +129,62 @@ async function pbFilamenteLaden(){
   }
   fils.sort((a,b)=>(a.addedAt||0)-(b.addedAt||0)||String(a.id).localeCompare(String(b.id)));
   return {stand,fils};
+}
+// Erweiterter Server (pb_hooks/tischwaage.pb.js): führt Änderungen zusammen, statt sie zu überschreiben.
+// Fehlt er, speichert die App wie bis v7.24.
+let serverErweitert=false;
+async function ftPruefen(){
+  try{const r=await fetch("/api/ft/info",{cache:"no-store"});return r.ok&&(await r.json()).version>=1;}catch{return false;}
+}
+async function ftSenden(weg,daten){
+  const r=await fetch(`/api/ft/${weg}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(daten)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.fehler||`Speichern ${weg}: HTTP ${r.status}`);
+  return j;
+}
+// JSON mit sortierten Feldern: gleicher Inhalt ergibt immer denselben Text, egal in welcher Reihenfolge
+function jsonSortiert(x){
+  return JSON.stringify(x,(k,v)=>v&&typeof v==="object"&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(n=>[n,v[n]])):v);
+}
+async function kerneLaden(){
+  if(!serverErweitert)return [];
+  return (await pbAlle("spulenkerne")).sort((a,b)=>a.marke.localeCompare(b.marke,"de")||a.gramm-b.gramm);
+}
+// Dieselben Zeilen stehen in server/pb_hooks/tischwaage_lib.js – nur gemeinsam ändern.
+// Führt zwei Stände eines Filaments zusammen. basis = Stand, von dem beide ausgingen.
+function vereinen(basis, server, meins) {
+  const gleich = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+  const felder = (b, s, m, gruppen) => {
+    const aus = {}, erledigt = {};
+    const nimm = (namen, quelle) => namen.forEach((k) => { erledigt[k] = true; if (quelle[k] !== undefined) aus[k] = quelle[k]; });
+    Object.keys(m).concat(Object.keys(s)).forEach((k) => {
+      if (erledigt[k]) return;
+      const g = gruppen.filter((x) => x.indexOf(k) >= 0)[0] || [k];
+      const anders = (x) => g.some((n) => !gleich(x[n], b[n]));
+      let quelle = anders(m) ? m : s;
+      if (g[0] === "weight" && anders(m) && anders(s) && (s.gewogenAm || 0) > (m.gewogenAm || 0)) quelle = s;
+      nimm(g, quelle);
+    });
+    return aus;
+  };
+  const spulen = (f) => {
+    const aus = {};
+    ["stock", "inUse"].forEach((liste) => (f[liste] || []).forEach((x) => { aus[x.id] = Object.assign({}, x, { liste_: liste }); }));
+    return aus;
+  };
+  const kopf = (f) => { const k = Object.assign({}, f); delete k.stock; delete k.inUse; return k; };
+  const b = spulen(basis), s = spulen(server), m = spulen(meins);
+  const aus = felder(kopf(basis), kopf(server), kopf(meins), []);
+  aus.stock = []; aus.inUse = [];
+  Object.keys(Object.assign({}, m, s)).forEach((id) => {
+    if (b[id] && (!m[id] || !s[id])) return; // einer hat die Spule gelöscht
+    const x = !s[id] ? Object.assign({}, m[id]) : !m[id] ? Object.assign({}, s[id])
+      : felder(b[id] || {}, s[id], m[id], [["liste_", "location", "printer", "slot"], ["weight", "gewogenAm"]]);
+    const liste = x.liste_;
+    delete x.liste_;
+    aus[liste].push(x);
+  });
+  return aus;
 }
 // Messungen der Waage auf die Spulen anwenden: die neueste Messung je Spule gewinnt.
 // Gibt die (ggf.) geänderten Filamente zurück; Spulen ohne Messung bleiben unverändert.
@@ -1020,7 +1085,34 @@ function LagerKachel({fil,spool,onClick}){
 }
 
 // ── Spulen-Detail ──
-function SpulenDetail({fil,spoolId,ortVon,onSpool,onBack,onEdit,onDelete,onAddSpool,onWiegen,onRfid,onPlatz}){
+// Datum für <input type="date"> in Ortszeit
+function datumFeld(ts){
+  if(!ts)return "";
+  const d=new Date(ts), z=n=>String(n).padStart(2,"0");
+  return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`;
+}
+// Leergewicht einer Spule: eintippen oder aus den gesammelten Spulenkernen wählen
+function LeergewichtModal({fil,spool,kerne,onSave,onClose}){
+  const [g,setG]=useState(spool.leer??"");
+  // Kerne desselben Herstellers zuerst
+  const eigene=k=>k.marke.toLowerCase()===(fil.brand||"").toLowerCase();
+  const liste=[...kerne.filter(eigene),...kerne.filter(k=>!eigene(k))];
+  const wert=g===""?undefined:parseInt(g), ok=wert===undefined||(wert>=0&&wert<=2000);
+  return <Modal title="Leergewicht" onClose={onClose}>
+    <div style={{fontSize:13,color:TEXT_DIM,lineHeight:1.5}}>Gewicht der leeren Spule. Das Restgewicht ändert sich dadurch nicht, die Tischwaage rechnet ab dem nächsten Wiegen damit.</div>
+    <Field label="LEERGEWICHT (g)"><input style={inputStyle} type="number" inputMode="numeric" value={g} placeholder="z.B. 250" onChange={e=>setG(e.target.value)}/></Field>
+    {liste.length>0&&<>
+      <div style={{...etikett,marginTop:4}}>AUS SPULENKERNEN</div>
+      {liste.map(k=><button key={k.id} onClick={()=>setG(String(Math.round(k.gramm)))} style={{...bloss,display:"flex",alignItems:"center",gap:10,width:"100%",textAlign:"left",
+        background:SURFACE2,borderRadius:14,padding:"11px 14px",boxShadow:String(Math.round(k.gramm))===String(g)?`inset 0 0 0 1.5px ${TEXT}`:"none"}}>
+        <span style={{flex:1,minWidth:0,fontSize:14}}>{k.marke}<span style={{color:TEXT_DIM}}>{k.art?` · ${k.art}`:""}</span></span>
+        <span style={{fontSize:14,fontWeight:700}}>{Math.round(k.gramm)} g</span></button>)}
+    </>}
+    <button disabled={!ok} onClick={()=>onSave({leer:wert})} style={{...bloss,background:TEXT,color:BG,borderRadius:14,padding:"14px 0",fontWeight:700,fontSize:15,width:"100%",textAlign:"center",opacity:ok?1:0.4}}>Speichern</button>
+  </Modal>;
+}
+
+function SpulenDetail({fil,spoolId,ortVon,onSpool,onBack,onEdit,onDelete,onAddSpool,onWiegen,onRfid,onPlatz,onLeer,onSpuleAendern}){
   const [menu,setMenu]=useState(false);
   const spulen=[
     ...(fil.stock||[]).map(s=>({s,imDrucker:false})),
@@ -1072,6 +1164,23 @@ function SpulenDetail({fil,spoolId,ortVon,onSpool,onBack,onEdit,onDelete,onAddSp
         <button onClick={()=>onPlatz(akt.s)} style={kachel}><Icon name="printer" size={22}/>{akt.imDrucker?"Umlegen":"In Drucker"}</button>
       </>:<button onClick={onAddSpool} style={{...kachel,background:TEXT,color:BG,fontWeight:700,fontSize:14,flexDirection:"row",justifyContent:"center"}}><Icon name="plus" size={18}/>Spule hinzufügen</button>}
     </div>
+
+    {akt&&<div style={{background:SURFACE,borderRadius:16,marginBottom:18,fontSize:14}}>
+      <button onClick={()=>onLeer(akt.s)} style={{...bloss,display:"flex",alignItems:"center",gap:8,width:"100%",padding:"12px 14px",textAlign:"left",fontSize:14}}>
+        <span style={{flex:1,color:TEXT_DIM}}>Leergewicht</span>
+        <span style={{fontWeight:600}}>{akt.s.leer===undefined?"eintragen":`${akt.s.leer} g`}</span><span style={{color:TEXT_MUTED}}><Icon name="next" size={16}/></span>
+      </button>
+      <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 14px",borderTop:`1px solid ${BORDER}`}}>
+        <span style={{flex:1,color:TEXT_DIM}}>Getrocknet</span>
+        <input type="date" aria-label="Zuletzt getrocknet" value={datumFeld(akt.s.getrocknetAm)} max={datumFeld(Date.now())}
+          onChange={e=>onSpuleAendern(akt.s.id,{getrocknetAm:e.target.value?new Date(e.target.value+"T12:00").getTime():undefined})}
+          style={{...inputStyle,width:142,padding:"7px 8px",fontSize:13,colorScheme:"dark"}}/>
+        <button onClick={()=>onSpuleAendern(akt.s.id,{getrocknetAm:Date.now()})} style={{...bloss,background:SURFACE2,borderRadius:10,padding:"9px 12px",fontSize:13,fontWeight:600}}>Heute</button>
+      </div>
+      {akt.s.tag&&<div style={{display:"flex",alignItems:"center",gap:8,padding:"12px 14px",borderTop:`1px solid ${BORDER}`}}>
+        <span style={{flex:1,color:TEXT_DIM}}>Tag</span><span style={{fontSize:13,wordBreak:"break-all",textAlign:"right"}}>{akt.s.tag}</span>
+      </div>}
+    </div>}
 
     {spulen.length>0&&<>
       <div style={{...etikett,marginBottom:8}}>{spulen.length} SPULE{spulen.length!==1?"N":""}</div>
@@ -1453,8 +1562,9 @@ function RfidWriteModal({fil,startSpoolId,onClose}){
     try{await writeTagWebNFC(payload);setStatus({type:"ok",msg:"✓ Tag beschrieben"});}
     catch(e){setStatus({type:"err",msg:"Schreiben fehlgeschlagen: "+(e&&e.message?e.message:String(e))});}
   }
-  function writeScale(){
-    window.location.href=scaleWriteUrl(loadScaleHost(),payload);
+  const alleWaagen=waagen();
+  function writeScale(host){
+    window.location.href=scaleWriteUrl(host,payload);
   }
   function copyPayload(){
     const {rest,...ohneRest}=payload; // "rest" ist nur für die Waage, nicht für den Tag
@@ -1510,10 +1620,10 @@ function RfidWriteModal({fil,startSpoolId,onClose}){
 
     {hasWebNFC&&<button onClick={writePhone} disabled={status?.type==="wait"||!fits} style={haupt}><Icon name="nfc" size={20}/>Mit Handy schreiben</button>}
     {viaScale&&<>
-      <button onClick={writeScale} disabled={!fits} style={haupt}><Icon name="scale" size={20}/>Über Waage schreiben</button>
+      {alleWaagen.map(w=><button key={w.name} onClick={()=>writeScale(w.host)} disabled={!fits} style={haupt}><Icon name="scale" size={20}/>Über {alleWaagen.length>1?w.name:"Waage"} schreiben</button>)}
       <button onClick={copyPayload} disabled={!fits} style={neben}><Icon name="list" size={17}/>Für NFC Tools kopieren</button>
       <div style={{fontSize:12,color:TEXT_MUTED,textAlign:"center",lineHeight:1.5}}>
-        Öffnet die Seite der Waage ({loadScaleHost()}).<br/>Handy muss im selben WLAN sein · Adresse in ⚙️ einstellen.
+        Öffnet die Seite der Waage ({alleWaagen.map(w=>w.host).join(" oder ")}).<br/>Handy muss im selben WLAN sein · Adresse in ⚙️ einstellen.
       </div>
     </>}
 
@@ -1834,13 +1944,47 @@ function FilamentModal({initial,onSave,onClose,onDelete,printers,onAddPrinter}){
 }
 
 // ── Settings Modal ──
-function SettingsModal({onClose,printers,einheiten,fotos,statistik,onSavePrinters,onSaveEinheiten,onSaveFotos,onSaveOrte,allFilaments,onImport}){
+// Spulenkerne: Gewichte leerer Spulen je Hersteller. Wird sofort gespeichert.
+function KerneEditor({kerne,marken,onNeu,onWeg}){
+  const leer={marke:"",art:KERN_ARTEN[0],gramm:""};
+  const [neu,setNeu]=useState(leer), [fehler,setFehler]=useState("");
+  const g=parseInt(neu.gramm), ok=neu.marke.trim()&&g>=10&&g<=600;
+  async function anlegen(){
+    try{await onNeu({...neu,marke:neu.marke.trim(),gramm:g});setNeu(leer);setFehler("");}catch(e){setFehler(e.message);}
+  }
+  async function weg(k){
+    if(!window.confirm(`Spulenkern „${k.marke}${k.art?" · "+k.art:""}“ (${Math.round(k.gramm)} g) löschen?`))return;
+    try{await onWeg(k);setFehler("");}catch(e){setFehler(e.message);}
+  }
+  return <div style={{display:"flex",flexDirection:"column",gap:6}}>
+    {kerne.map(k=><div key={k.id} style={{display:"flex",alignItems:"center",gap:8,background:SURFACE2,borderRadius:12,padding:"9px 12px"}}>
+      <div style={{flex:1,minWidth:0}}><div style={{fontSize:14,fontWeight:600}}>{k.marke}</div>
+        <div style={{fontSize:11,color:TEXT_MUTED}}>{[k.art,`${k.anzahl||1}× gewogen`].filter(Boolean).join(" · ")}</div></div>
+      <span style={{fontSize:14,fontWeight:700}}>{Math.round(k.gramm)} g</span>
+      <button onClick={()=>weg(k)} aria-label={`Spulenkern ${k.marke} löschen`} style={{...bloss,color:ROT,padding:"4px 2px"}}><Icon name="trash" size={16}/></button>
+    </div>)}
+    <div style={{display:"flex",gap:6}}>
+      <input style={{...inputStyle,flex:2}} list="kern-marken" aria-label="Hersteller des Spulenkerns" value={neu.marke} placeholder="Hersteller" onChange={e=>setNeu(n=>({...n,marke:e.target.value}))}/>
+      <datalist id="kern-marken">{marken.map(m=><option key={m} value={m}/>)}</datalist>
+      <input style={{...inputStyle,flex:1}} type="number" inputMode="numeric" aria-label="Gewicht des Spulenkerns" value={neu.gramm} placeholder="Gramm" onChange={e=>setNeu(n=>({...n,gramm:e.target.value}))}/>
+    </div>
+    <div style={{display:"flex",gap:6}}>
+      <select style={{...inputStyle,flex:1}} aria-label="Art des Spulenkerns" value={neu.art} onChange={e=>setNeu(n=>({...n,art:e.target.value}))}>{KERN_ARTEN.map(a=><option key={a}>{a}</option>)}</select>
+      <button onClick={anlegen} disabled={!ok} style={{...bloss,flex:1,background:SURFACE2,borderRadius:10,fontSize:13,fontWeight:600,textAlign:"center",opacity:ok?1:0.4}}>+ Spulenkern</button>
+    </div>
+    {fehler&&<div style={{fontSize:12,color:ROT}}>{fehler}</div>}
+    <div style={{fontSize:11,color:TEXT_MUTED,lineHeight:1.5}}>Gleicher Hersteller und gleiche Art: Bis 10 g Unterschied wird der Mittelwert gebildet, sonst gibt es einen eigenen Eintrag.</div>
+  </div>;
+}
+
+function SettingsModal({onClose,kerne,onKernNeu,onKernWeg,printers,einheiten,fotos,statistik,onSavePrinters,onSaveEinheiten,onSaveFotos,onSaveOrte,allFilaments,onImport}){
   const [key,setKey]=useState(loadApiKey());
   const [saved,setSaved]=useState(false);
   const [copied,setCopied]=useState(false);
   const [showKey,setShowKey]=useState(false);
   const [printerList,setPrinterList]=useState(printers.join("\n"));
   const [scaleHost,setScaleHost]=useState(loadScaleHost());
+  const [scaleHost2,setScaleHost2]=useState(loadScaleHost2());
   const [einh,setEinh]=useState(einheiten);
   const [fotosNeu,setFotosNeu]=useState(fotos);
   const [beruehrung,setBeruehrung]=useState(beruehrungAn);
@@ -1855,7 +1999,9 @@ function SettingsModal({onClose,printers,einheiten,fotos,statistik,onSavePrinter
 
   function handleSave(){
     saveApiKey(key.trim());
-    saveScaleHost(scaleHost.trim().replace(/^https?:\/\//,"").replace(/\/+$/,""));
+    const adresse=h=>h.trim().replace(/^https?:\/\//,"").replace(/\/+$/,"");
+    saveScaleHost(adresse(scaleHost));
+    saveScaleHost2(adresse(scaleHost2));
     onSavePrinters(druckerNeu);
     // nur Einheiten der aktuellen Drucker behalten
     onSaveEinheiten(Object.fromEntries(druckerNeu.filter(p=>einh[p]).map(p=>[p,einh[p]])));
@@ -1901,6 +2047,9 @@ function SettingsModal({onClose,printers,einheiten,fotos,statistik,onSavePrinter
         <div style={{fontSize:11,color:TEXT_MUTED}}>Orte mit Spulen lassen sich nur umbenennen – zum Löschen erst die Spulen umlagern.</div>
       </div>
     </Field>
+    {kerne&&<Field label="SPULENKERNE (GEWICHT LEERER SPULEN)">
+      <KerneEditor kerne={kerne} marken={[...new Set(allFilaments.map(f=>f.brand).filter(Boolean))].sort()} onNeu={onKernNeu} onWeg={onKernWeg}/>
+    </Field>}
     <div style={{...mono,fontSize:11,lineHeight:1.8,background:"#0d0d10",border:"1px solid #2a2a31",borderRadius:12,padding:"10px 12px"}}>
       <div style={{color:MINT,fontWeight:700,marginBottom:4}}>API-Key (Anthropic)</div>
       <div style={{color:TEXT_DIM,marginBottom:8}}>Der Key wird für die KI-Etikettenerkennung im Scan-Tab verwendet. Claude analysiert das Foto und extrahiert automatisch Hersteller, Material, Farbe und Gewicht.</div>
@@ -1943,6 +2092,9 @@ function SettingsModal({onClose,printers,einheiten,fotos,statistik,onSavePrinter
     <Field label="WAAGE-ADRESSE (RFID SCHREIBEN)">
       <input style={inputStyle} value={scaleHost} onChange={e=>setScaleHost(e.target.value)} placeholder={DEFAULT_SCALE_HOST}/>
       <span style={{...mono,color:TEXT_MUTED,fontSize:9,marginTop:3}}>ESPHome-Name + .local oder IP, z.B. spulenwaage.local oder 192.168.1.50</span>
+    </Field>
+    <Field label="TISCHWAAGE-ADRESSE (LEER = KEINE)">
+      <input style={inputStyle} value={scaleHost2} onChange={e=>setScaleHost2(e.target.value)} placeholder="z.B. tischwaage.local"/>
     </Field>
     <button onClick={handleSave} style={{
       background:saved?"#1f3a2a":TEXT,color:saved?MINT:BG,border:saved?`1px solid ${MINT}`:"none",
@@ -2033,6 +2185,7 @@ function App(){
   const [printers,setPrinters]=useState(loadPrinters);
   const [einheiten,setEinheiten]=useState(loadEinheiten);
   const [fotos,setFotos]=useState(loadFotos);
+  const [kerne,setKerne]=useState(null);       // Spulenkerne; null = Server kann das (noch) nicht
   const [modal,setModal]=useState(null);
   // Für den Start-Wächter in index.html: die App läuft
   useEffect(()=>{window.__appLaeuft=true;},[]);
@@ -2058,16 +2211,28 @@ function App(){
   // Nur Unterschiede schicken: neue anlegen, geänderte aktualisieren, gelöschte entfernen
   function filamenteHochladen(){
     return inWarteschlange(async()=>{
-      const map=stand.current, ids=new Set();
-      for(const f of filsRef.current){
+      const map=stand.current, ids=new Set(), gesendet=filsRef.current, abgeglichen=new Map(), weg=new Set();
+      for(const f of gesendet){
         ids.add(f.id);
         const json=JSON.stringify(f), alt=map.get(f.id);
         if(!alt){const r=await pbSchreiben("POST","filamente",null,{app_id:f.id,daten:f});map.set(f.id,{rid:r.id,json});}
-        else if(alt.json!==json){await pbSchreiben("PATCH","filamente",alt.rid,{daten:f});alt.json=json;}
+        else if(alt.json!==json){
+          if(!serverErweitert){await pbSchreiben("PATCH","filamente",alt.rid,{daten:f});alt.json=json;continue;}
+          // Server führt mit Änderungen anderer Geräte und der Waagen zusammen
+          const r=await ftSenden("filament",{app_id:f.id,basis:alt.json,daten:json});
+          if(r.geloescht){map.delete(f.id);weg.add(f.id);continue;}
+          alt.json=r.daten;
+          if(r.daten!==json)abgeglichen.set(f.id,{f,server:JSON.parse(r.daten)});
+        }
       }
       for(const [appId,v] of [...map]){
         if(!ids.has(appId)){await pbSchreiben("DELETE","filamente",v.rid);map.delete(appId);}
       }
+      // Was andere inzwischen geändert haben, hier übernehmen – ohne neue Eingaben auf diesem Gerät zu verlieren
+      if(abgeglichen.size||weg.size)setFilaments(fs=>fs.filter(x=>!weg.has(x.id)).map(x=>{
+        const a=abgeglichen.get(x.id);
+        return !a?x:x===a.f?a.server:vereinen(a.f,a.server,x);
+      }));
       // Messungen erst löschen, wenn ihr Gewicht sicher auf dem Server gespeichert ist
       // (oder sie durch eine neuere Messung derselben Spule ersetzt wurden)
       const behalten=[];
@@ -2080,14 +2245,14 @@ function App(){
         else behalten.push(m);
       }
       offeneMessungen.current=behalten;
-      ungespeichert.current=false;
+      if(filsRef.current===gesendet)ungespeichert.current=false;   // sonst kam während des Speicherns etwas dazu
       setServer(s=>s.modus==="ok"?s:{modus:"ok"});
     });
   }
   function einstellungenHochladen(){
     return inWarteschlange(async()=>{
       const daten={drucker:printersRef.current,einheiten:einheitenRef.current,fotos:fotosRef.current,materialien:loadCustomMats(),lagerorte:loadCustomLocs()};
-      const json=JSON.stringify(daten);
+      const json=jsonSortiert(daten);
       if(einstStand.current&&einstStand.current.json===json)return;
       if(einstStand.current){await pbSchreiben("PATCH","einstellungen",einstStand.current.rid,{daten});einstStand.current.json=json;}
       else{const r=await pbSchreiben("POST","einstellungen",null,{name:"allgemein",daten});einstStand.current={rid:r.id,json};}
@@ -2107,7 +2272,7 @@ function App(){
     vereinen("custom_materials",d.materialien);
     // Lagerorte vom Server ersetzen die eigenen (sonst kämen gelöschte/umbenannte Orte zurück)
     if(Array.isArray(d.lagerorte))localStorage.setItem("custom_locations",JSON.stringify(d.lagerorte));
-    einstStand.current={rid:rec.id,json:JSON.stringify(d)};
+    einstStand.current={rid:rec.id,json:jsonSortiert(d)};
   }
 
   // Neue Messungen der Waage übernehmen (bereits übernommene nicht doppelt)
@@ -2123,6 +2288,8 @@ function App(){
   useEffect(()=>{(async()=>{
     if(!(await pbVerfuegbar())){setServer({modus:"lokal"});return;}
     try{
+      serverErweitert=await ftPruefen();
+      if(serverErweitert)setKerne(await kerneLaden().catch(()=>[]));
       const [{stand:s,fils},einst,messungen]=await Promise.all([pbFilamenteLaden(),pbAlle("einstellungen"),pbAlle("messungen")]);
       const rec=einst.find(r=>r.name==="allgemein");
       if(rec)einstellungenUebernehmen(rec);
@@ -2179,7 +2346,8 @@ function App(){
         const mitMessungen=messungenEinarbeiten(fils,messungen);
         if(JSON.stringify(mitMessungen)!==JSON.stringify(filsRef.current))setFilaments(mitMessungen);
         const rec=einst.find(r=>r.name==="allgemein");
-        if(rec&&(!einstStand.current||JSON.stringify(rec.daten)!==einstStand.current.json))einstellungenUebernehmen(rec);
+        if(rec&&(!einstStand.current||jsonSortiert(rec.daten)!==einstStand.current.json))einstellungenUebernehmen(rec);
+        if(serverErweitert)setKerne(await kerneLaden().catch(()=>[]));
         setServer(x=>x.modus==="ok"?x:{modus:"ok"});
       }catch(e){
         setServer({modus:"fehler",msg:e.message});
@@ -2284,6 +2452,14 @@ function App(){
     });
   }
 
+  // Einzelne Angaben einer Spule ändern (Leergewicht, getrocknet …), undefined entfernt sie
+  function spuleAendern(filId,spoolId,felder){
+    const neu=l=>(l||[]).map(s=>s.id===spoolId?{...s,...felder}:s);
+    setFilaments(fs=>fs.map(f=>f.id===filId?{...f,stock:neu(f.stock),inUse:neu(f.inUse)}:f));
+  }
+  async function kernNeu(k){await ftSenden("kern",k);setKerne(await kerneLaden());}
+  async function kernWeg(k){await pbSchreiben("DELETE","spulenkerne",k.id);setKerne(await kerneLaden());}
+
   function handleAddPrinter(list){
     setPrinters(list);
   }
@@ -2307,6 +2483,8 @@ function App(){
   const [slotFuellen,setSlotFuellen]=useState(null); // {printer, slot, mehrere}
   const [rfidFor,setRfidFor]=useState(null);      // {filId, spoolId}
   const [scanSheet,setScanSheet]=useState(false);
+  const [waagenWahl,setWaagenWahl]=useState(false); // Auswahl, wenn zwei Waagen eingetragen sind
+  const [leerFor,setLeerFor]=useState(null);       // {filId, spoolId}
   const [radOffen,setRadOffen]=useState(false);
 
   function zeige(s){setScreen(s);window.scrollTo(0,0);}
@@ -2364,15 +2542,21 @@ function App(){
     }
     // Rückweg 1: Waagen-Fenster schickt das Ergebnis per postMessage
     function onMsg(e){
-      if(e.origin!==`http://${loadScaleHost()}`)return;
+      if(!waagen().some(w=>e.origin===`http://${w.host}`))return;
       if(e.data&&e.data.type==="filament-waage")handleScaleResult(e.data.ergebnis);
     }
     window.addEventListener("message",onMsg);
     return ()=>window.removeEventListener("message",onMsg);
   },[]);
-  function syncFromScale(){
+  function syncFromScale(host){
     if(total===0){alert("Erst Filament anlegen.");return;}
-    const url=scaleSyncUrl(loadScaleHost(),location.origin+location.pathname);
+    const alle=waagen();
+    if(typeof host!=="string"){
+      if(alle.length>1){setWaagenWahl(true);return;}
+      host=alle[0].host;
+    }
+    setWaagenWahl(false);
+    const url=scaleSyncUrl(host,location.origin+location.pathname);
     const w=window.open(url,"_blank");
     if(!w)window.location.href=url;
   }
@@ -2398,6 +2582,8 @@ function App(){
   useEffect(()=>{if(screen==="detail"&&!detailFil)setScreen("home");},[screen,detailFil]);
   const platzFil=platz&&filaments.find(f=>f.id===platz.filId);
   const platzSpule=platzFil&&spulenVon(platzFil).find(s=>s.id===platz.spoolId);
+  const leerFil=leerFor&&filaments.find(f=>f.id===leerFor.filId);
+  const leerSpule=leerFil&&spulenVon(leerFil).find(s=>s.id===leerFor.spoolId);
   const rfidFil=rfidFor&&filaments.find(f=>f.id===rfidFor.filId);
 
   const chip=aktiv=>({...bloss,fontSize:12,padding:"7px 13px",borderRadius:99,whiteSpace:"nowrap",flexShrink:0,
@@ -2504,6 +2690,8 @@ function App(){
       onAddSpool={()=>spuleHinzufuegen(detailFil)}
       onWiegen={syncFromScale}
       onRfid={id=>setRfidFor({filId:detailFil.id,spoolId:id})}
+      onLeer={s=>setLeerFor({filId:detailFil.id,spoolId:s.id})}
+      onSpuleAendern={(id,felder)=>spuleAendern(detailFil.id,id,felder)}
       onPlatz={s=>setPlatz({filId:detailFil.id,spoolId:s.id})}/>}
 
     {/* ── Regal-QR ── */}
@@ -2530,6 +2718,12 @@ function App(){
 
     </div>
   </div>
+    {waagenWahl&&<Modal title="Welche Waage?" onClose={()=>setWaagenWahl(false)}>
+      {waagen().map(w=><button key={w.name} onClick={()=>syncFromScale(w.host)} style={{...bloss,display:"flex",alignItems:"center",gap:12,width:"100%",background:SURFACE2,borderRadius:14,padding:"14px",textAlign:"left"}}>
+        <Icon name="scale" size={22}/><span><span style={{display:"block",fontSize:15,fontWeight:600}}>{w.name}</span><span style={{display:"block",fontSize:12,color:TEXT_DIM,marginTop:2}}>{w.host}</span></span></button>)}
+    </Modal>}
+    {leerSpule&&<LeergewichtModal fil={leerFil} spool={leerSpule} kerne={kerne||[]} onClose={()=>setLeerFor(null)}
+      onSave={felder=>{spuleAendern(leerFil.id,leerSpule.id,felder);setLeerFor(null);}}/>}
     {waageSync&&<WaageSyncModal sync={waageSync} onApply={applySync} onClose={()=>setWaageSync(null)}/>}
     {dupeCheck&&<DuplicateModal
       existing={dupeCheck.existing}
@@ -2556,7 +2750,7 @@ function App(){
       onNeu={()=>{setModal({inUse:[{id:genId(),printer:slotFuellen.printer,slot:slotFuellen.slot,weight:""}]});setSlotFuellen(null);}}/>}
     {rfidFil&&<RfidWriteModal fil={rfidFil} startSpoolId={rfidFor.spoolId} onClose={()=>setRfidFor(null)}/>}
     {modal==="add"&&<FilamentModal onSave={handleSave} onClose={()=>setModal(null)} printers={printers} onAddPrinter={handleAddPrinter}/>}
-    {modal==="settings"&&<SettingsModal onClose={()=>setModal(null)} printers={printers} einheiten={einheiten} fotos={fotos}
+    {modal==="settings"&&<SettingsModal kerne={kerne} onKernNeu={kernNeu} onKernWeg={kernWeg} onClose={()=>setModal(null)} printers={printers} einheiten={einheiten} fotos={fotos}
       statistik={{kg:gesamtKg,spulen:totalSpools,materialien:usedMats.length}}
       onSavePrinters={p=>{setPrinters(p);savePrinters(p);}} onSaveEinheiten={setEinheiten} onSaveFotos={setFotos} onSaveOrte={orteSpeichern}
       allFilaments={filaments} onImport={(fils,prts,einh)=>{setFilaments(fils);saveFilaments(fils);setPrinters(prts);savePrinters(prts);if(einh)setEinheiten(einh);setModal(null);}}/>}
