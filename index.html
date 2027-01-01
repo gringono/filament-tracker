@@ -74,10 +74,24 @@
       b.style.display = "";
       window.dispatchEvent(new Event("resize"));
     }
+    // Über https startet die Seite aus dem Zwischenspeicher, das geht immer sofort.
+    // Über http muss der Server antworten: Direkt nach dem Aufwachen steht das WLAN oft noch
+    // nicht, Neuladen endet dann schwarz. Darum erst nachfragen, sonst die laufende App behalten.
+    window.__neuLaden = function () {
+      if (navigator.serviceWorker && navigator.serviceWorker.controller) { location.reload(); return; }
+      var bis = Date.now() + 20000;
+      (function frage() {
+        var c = new AbortController(), t = setTimeout(function () { c.abort(); }, 3000);
+        fetch("./manifest.json?" + Date.now(), { cache: "no-store", signal: c.signal })
+          .then(function (r) { if (!r.ok) throw 0; clearTimeout(t); location.reload(); })
+          .catch(function () { clearTimeout(t); if (Date.now() < bis && document.visibilityState === "visible") setTimeout(frage, 1000); });
+      })();
+    };
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "hidden") { window.__verstecktSeit = Date.now(); return; }
-      if (window.__verstecktSeit && Date.now() - window.__verstecktSeit > 10 * 60 * 1000) { location.reload(); return; }
+      var lange = window.__verstecktSeit && Date.now() - window.__verstecktSeit > 10 * 60 * 1000;
       neuZeichnen();
+      if (lange) window.__neuLaden();
     });
     window.addEventListener("pageshow", function (e) { if (e.persisted) neuZeichnen(); });
   </script>
@@ -86,7 +100,17 @@
 <div id="root"><div id="start"><div class="titel">Filament <span>Tracker</span></div><div class="info">lädt …</div></div></div>
 <script src="./vendor/react.production.min.js"></script>
 <script src="./vendor/react-dom.production.min.js"></script>
-<script src="./app.js?v=7.25"></script>
-<script>if("serviceWorker" in navigator){navigator.serviceWorker.register("./sw.js");}</script>
+<script src="./app.js?v=7.26"></script>
+<script>
+  if ("serviceWorker" in navigator) {
+    // Neue App-Version kurz nach dem Öffnen geladen: gleich damit starten, sonst beim nächsten Öffnen
+    var hatteCache = !!navigator.serviceWorker.controller, geoeffnet = Date.now();
+    navigator.serviceWorker.addEventListener("controllerchange", function () {
+      if (hatteCache && Date.now() - geoeffnet < 8000) location.reload();
+      hatteCache = true;
+    });
+    navigator.serviceWorker.register("./sw.js").catch(function () {});
+  }
+</script>
 </body>
 </html>

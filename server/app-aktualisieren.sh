@@ -54,7 +54,8 @@ warte() {  # $1 = Adresse, bis zu 20 s
 }
 # Unbekannte Adressen beantwortet PocketBase mit der App-Seite, deshalb den Inhalt prüfen
 funktionen() { curl -fsS -m 10 "$1/api/ft/info" 2>/dev/null | grep -q '"version"'; }
-filamente() { curl -fsS -m 30 "$1/api/collections/filamente/records?perPage=500&sort=app_id&fields=app_id,daten"; }
+# Ohne "fields=": damit mischt PocketBase die Reihenfolge der Felder bei jeder Abfrage neu
+filamente() { curl -fsS -m 30 "$1/api/collections/filamente/records?perPage=500&sort=app_id"; }
 
 alter_stand() {
   echo "Der alte Stand wird zurückgeholt ..."

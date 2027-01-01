@@ -31,7 +31,7 @@ function useViewport(){
   return {...vp,zoom,isMobile:vp.width<=600};
 }
 
-const VERSION="v7.25";
+const VERSION="v7.26";
 const STORAGE_KEY="filament_v3";
 const API_KEY_KEY="filament_apikey";
 const PRINTERS_KEY="filament_printers";
@@ -93,13 +93,42 @@ function fotoVerkleinern(datei){
 // Läuft die App auf dem PocketBase-Server (Ordner pb_public), speichert sie dort,
 // damit alle Geräte denselben Stand haben. Auf GitHub o.ä. bleibt alles wie bisher
 // nur im Browser. localStorage dient im Server-Betrieb als Zwischenspeicher.
+// Ohne Zeitgrenze kann eine Anfrage nach dem Aufwachen des iPhones ewig hängen
+async function hole(url,opt={},ms=15000){
+  const c=new AbortController(), t=setTimeout(()=>c.abort(),ms);
+  try{
+    const r=await fetch(url,{...opt,signal:c.signal});
+    const text=await r.text();
+    return {ok:r.ok,status:r.status,json:async()=>JSON.parse(text)};
+  }catch(e){throw c.signal.aborted?new Error("Server antwortet nicht"):e;}
+  finally{clearTimeout(t);}
+}
+// true = Server da, false = hier gibt es keinen Server (z.B. GitHub), null = gerade nicht erreichbar
 async function pbVerfuegbar(){
-  try{const r=await fetch("/api/health",{cache:"no-store"});return r.ok;}catch{return false;}
+  try{const r=await hole("/api/health",{cache:"no-store"},5000);return r.ok?true:r.status>=500?null:false;}catch{return null;}
+}
+// Änderungen, die den Server noch nicht erreicht haben: Hier liegt der Server-Stand davor.
+// Damit bleiben sie auch erhalten, wenn die App ohne Verbindung geschlossen wird.
+const OFFEN_KEY="filament_offen";
+function loadOffen(){try{const o=JSON.parse(localStorage.getItem(OFFEN_KEY));return Array.isArray(o)?o:null;}catch{return null;}}
+function saveOffen(basis){try{if(!localStorage.getItem(OFFEN_KEY))localStorage.setItem(OFFEN_KEY,JSON.stringify(basis));}catch{}}
+function clearOffen(){try{localStorage.removeItem(OFFEN_KEY);}catch{}}
+// Ohne Verbindung Geändertes mit dem Server-Stand zusammenführen
+function offeneAenderungen(basis,server,meins){
+  const b=new Map(basis.map(f=>[f.id,f])), m=new Map(meins.map(f=>[f.id,f])), s=new Set(server.map(f=>f.id));
+  const aus=[];
+  for(const f of server){
+    const alt=b.get(f.id), ich=m.get(f.id);
+    if(alt&&!ich)continue;                                  // hier gelöscht
+    aus.push(alt&&JSON.stringify(alt)!==JSON.stringify(ich)?vereinen(alt,f,ich):f);
+  }
+  for(const f of meins)if(!b.has(f.id)&&!s.has(f.id))aus.push(f);   // hier neu angelegt
+  return aus;
 }
 async function pbAlle(tabelle){
   let page=1,items=[];
   for(;;){
-    const r=await fetch(`/api/collections/${tabelle}/records?perPage=500&page=${page}`,{cache:"no-store"});
+    const r=await hole(`/api/collections/${tabelle}/records?perPage=500&page=${page}`,{cache:"no-store"});
     if(!r.ok)throw new Error(`Laden ${tabelle}: HTTP ${r.status}`);
     const j=await r.json();
     items=items.concat(j.items||[]);
@@ -109,7 +138,7 @@ async function pbAlle(tabelle){
   return items;
 }
 async function pbSchreiben(methode,tabelle,id,daten){
-  const r=await fetch(`/api/collections/${tabelle}/records`+(id?`/${id}`:""),{
+  const r=await hole(`/api/collections/${tabelle}/records`+(id?`/${id}`:""),{
     method:methode,
     headers:daten?{"Content-Type":"application/json"}:{},
     body:daten?JSON.stringify(daten):undefined,
@@ -134,10 +163,11 @@ async function pbFilamenteLaden(){
 // Fehlt er, speichert die App wie bis v7.24.
 let serverErweitert=false;
 async function ftPruefen(){
-  try{const r=await fetch("/api/ft/info",{cache:"no-store"});return r.ok&&(await r.json()).version>=1;}catch{return false;}
+  const r=await hole("/api/ft/info",{cache:"no-store"});   // Verbindungsfehler: weiterreichen, sonst gälte der Server als alt
+  try{return r.ok&&(await r.json()).version>=1;}catch{return false;}
 }
 async function ftSenden(weg,daten){
-  const r=await fetch(`/api/ft/${weg}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(daten)});
+  const r=await hole(`/api/ft/${weg}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(daten)});
   const j=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(j.fehler||`Speichern ${weg}: HTTP ${r.status}`);
   return j;
@@ -2191,7 +2221,7 @@ function App(){
   useEffect(()=>{window.__appLaeuft=true;},[]);
 
   // ── Server-Abgleich (nur wenn die App auf dem PocketBase-Server läuft) ──
-  const [server,setServer]=useState({modus:"pruefe"}); // pruefe | lokal | ok | fehler
+  const [server,setServer]=useState({modus:"pruefe"}); // pruefe | warte | lokal | ok | fehler
   const filsRef=useRef(filaments); filsRef.current=filaments;
   const printersRef=useRef(printers); printersRef.current=printers;
   const einheitenRef=useRef(einheiten); einheitenRef.current=einheiten;
@@ -2200,6 +2230,8 @@ function App(){
   const einstStand=useRef(null);       // {rid, json} der Einstellungen auf dem Server
   const ungespeichert=useRef(false);   // lokale Änderungen, die noch nicht auf dem Server sind
   const warteschlange=useRef(Promise.resolve());
+  const start=useRef(null);            // Stand beim Öffnen, bis der Server zum ersten Mal geantwortet hat
+  if(!start.current)start.current={fils:filaments,basis:loadOffen()||filaments,printers,einheiten,fotos};
   const offeneMessungen=useRef([]);    // übernommene Waagen-Messungen, die noch gelöscht werden müssen
   const serverAktiv=server.modus==="ok"||server.modus==="fehler";
 
@@ -2245,7 +2277,7 @@ function App(){
         else behalten.push(m);
       }
       offeneMessungen.current=behalten;
-      if(filsRef.current===gesendet)ungespeichert.current=false;   // sonst kam während des Speicherns etwas dazu
+      if(filsRef.current===gesendet){ungespeichert.current=false;clearOffen();}   // sonst kam während des Speicherns etwas dazu
       setServer(s=>s.modus==="ok"?s:{modus:"ok"});
     });
   }
@@ -2261,9 +2293,12 @@ function App(){
   // Einstellungen vom Server übernehmen: Drucker ersetzen, Materialien/Lagerorte zusammenführen
   function einstellungenUebernehmen(rec){
     const d=rec.daten||{};
-    if(Array.isArray(d.drucker)&&d.drucker.length)setPrinters(d.drucker);
-    if(d.einheiten&&typeof d.einheiten==="object"&&!Array.isArray(d.einheiten))setEinheiten(d.einheiten);
-    if(d.fotos&&typeof d.fotos==="object"&&!Array.isArray(d.fotos))setFotos(d.fotos);
+    // Beim ersten Verbinden behalten, was hier ohne Verbindung geändert wurde
+    const a=einstStand.current?null:start.current;
+    const frei=(ref,name)=>!a||ref.current===a[name];
+    if(Array.isArray(d.drucker)&&d.drucker.length&&frei(printersRef,"printers"))setPrinters(d.drucker);
+    if(d.einheiten&&typeof d.einheiten==="object"&&!Array.isArray(d.einheiten)&&frei(einheitenRef,"einheiten"))setEinheiten(d.einheiten);
+    if(d.fotos&&typeof d.fotos==="object"&&!Array.isArray(d.fotos)&&frei(fotosRef,"fotos"))setFotos(d.fotos);
     const vereinen=(key,liste)=>{
       if(!Array.isArray(liste))return;
       let cur=[];try{cur=JSON.parse(localStorage.getItem(key)||"[]");}catch{}
@@ -2285,28 +2320,59 @@ function App(){
   }
 
   // Beim Start: Läuft die App auf dem Server? Dann Stand vom Server holen.
-  useEffect(()=>{(async()=>{
-    if(!(await pbVerfuegbar())){setServer({modus:"lokal"});return;}
-    try{
-      serverErweitert=await ftPruefen();
-      if(serverErweitert)setKerne(await kerneLaden().catch(()=>[]));
-      const [{stand:s,fils},einst,messungen]=await Promise.all([pbFilamenteLaden(),pbAlle("einstellungen"),pbAlle("messungen")]);
-      const rec=einst.find(r=>r.name==="allgemein");
-      if(rec)einstellungenUebernehmen(rec);
-      stand.current=s;
-      if(s.size===0&&filsRef.current.length>0){
-        // Server noch leer, dieses Gerät hat aber Daten → als Startbestand hochladen?
-        if(!window.confirm(`Der Server ist noch leer. Die ${filsRef.current.length} Filamente dieses Geräts hochladen?`))setFilaments([]);
-      }else{
-        setFilaments(messungenEinarbeiten(fils,messungen));
-      }
-      einstellungenGeaendert=()=>einstellungenHochladen();
-      setServer({modus:"ok"});
-    }catch(e){setServer({modus:"fehler",msg:e.message});}
-  })();},[]);
+  // Ist er gerade nicht erreichbar (WLAN nach dem Aufwachen noch nicht da), alle 3 s neu versuchen.
+  useEffect(()=>{
+    let fertig=false,laeuft=false,timer=null;
+    async function verbinden(){
+      if(fertig||laeuft)return;
+      laeuft=true;
+      clearTimeout(timer);
+      try{
+        const da=await pbVerfuegbar();
+        if(da===false){fertig=true;setServer({modus:"lokal"});return;}
+        if(!da)throw new Error("Server nicht erreichbar");
+        serverErweitert=await ftPruefen();
+        if(serverErweitert)setKerne(await kerneLaden().catch(()=>[]));
+        const [{stand:s,fils},einst,messungen]=await Promise.all([pbFilamenteLaden(),pbAlle("einstellungen"),pbAlle("messungen")]);
+        if(fertig)return;
+        fertig=true;
+        const rec=einst.find(r=>r.name==="allgemein");
+        if(rec)einstellungenUebernehmen(rec);
+        stand.current=s;
+        const {fils:amStart,basis}=start.current, meins=filsRef.current;
+        if(s.size===0&&meins.length>0){
+          // Server noch leer, dieses Gerät hat aber Daten → als Startbestand hochladen?
+          if(!window.confirm(`Der Server ist noch leer. Die ${meins.length} Filamente dieses Geräts hochladen?`))setFilaments([]);
+        }else{
+          const geaendert=meins!==amStart||basis!==amStart;
+          setFilaments(messungenEinarbeiten(geaendert?offeneAenderungen(basis,fils,meins):fils,messungen));
+        }
+        einstellungenGeaendert=()=>einstellungenHochladen();
+        setServer({modus:"ok"});
+      }catch(e){
+        setServer({modus:"warte",msg:e.message});
+        timer=setTimeout(verbinden,3000);
+      }finally{laeuft=false;}
+    }
+    const sichtbar=()=>{if(document.visibilityState==="visible")verbinden();};
+    document.addEventListener("visibilitychange",sichtbar);
+    window.addEventListener("online",verbinden);
+    verbinden();
+    return ()=>{
+      fertig=true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange",sichtbar);
+      window.removeEventListener("online",verbinden);
+    };
+  },[]);
 
   // Speichern: immer lokal (Zwischenspeicher), im Server-Betrieb zusätzlich zum Server
   useEffect(()=>{
+    if(serverAktiv){
+      const map=stand.current;
+      if(filaments.length!==map.size||filaments.some(f=>map.get(f.id)?.json!==JSON.stringify(f)))
+        saveOffen([...map.values()].map(v=>JSON.parse(v.json)));
+    }else if(server.modus!=="lokal"&&filaments!==start.current.fils)saveOffen(start.current.basis);
     saveFilaments(filaments);
     if(!serverAktiv)return;
     ungespeichert.current=true;
@@ -2606,6 +2672,7 @@ function App(){
           <div style={{fontSize:12,color:TEXT_DIM,marginTop:3,display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
             <span>{totalSpools} Spulen · {alleDrucker.length} Drucker</span>
             {server.modus==="ok"&&<span title="Mit dem Server verbunden" style={{width:7,height:7,borderRadius:9,background:"#4ade80",display:"inline-block"}}/>}
+            {server.modus==="warte"&&<span title={server.msg} style={{color:"#fbbf24"}}>⚠ Keine Verbindung – Stand vom letzten Mal</span>}
             {server.modus==="fehler"&&<span title={server.msg} style={{color:ROT}}>⚠ Server nicht erreichbar</span>}
           </div>
         </div>
